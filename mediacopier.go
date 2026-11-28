@@ -2,128 +2,189 @@ package main
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
+	_ "github.com/gogpu/gg/gpu" // enable GPU SDF acceleration
+
+	"github.com/gogpu/gogpu"
+	"github.com/gogpu/systray"
+	"github.com/gogpu/ui/app"
+	"github.com/gogpu/ui/core/button"
+	"github.com/gogpu/ui/core/checkbox"
+	"github.com/gogpu/ui/core/dialog"
+	"github.com/gogpu/ui/core/listview"
+	"github.com/gogpu/ui/core/textfield"
+	"github.com/gogpu/ui/desktop"
+	"github.com/gogpu/ui/primitives"
+	"github.com/gogpu/ui/state"
+	"github.com/gogpu/ui/theme/material3"
+	"github.com/gogpu/ui/widget"
 	"github.com/shirou/gopsutil/v3/disk"
 )
 
-// GuiMessage acts as our cross-thread payload
+//go:embed lang/no.json
+var embeddedNoLang []byte
+
+// GuiMessage acts as our cross-goroutine payload.
 type GuiMessage struct {
 	Type string
 	Data any
 }
 
-// Global dictionary for translations
+// Global dictionary for translations.
 var langData map[string]string
 
 type UsbCopyApp struct {
-	fyneApp fyne.App
-	window  fyne.Window
+	gogpuApp *gogpu.App
+	uiApp    *app.App
+	tray     *systray.SystemTray
 
+	mu              sync.RWMutex
 	sourceDrive     string
 	destinationPath string
-	useDateFolder   bool
-	deleteAfterCopy bool
+	copying         bool
 	knownDrives     map[string]bool
+	files           []string
+	logs            []string
 
 	guiQueue chan GuiMessage
 
-	// UI Widgets
-	statusLabel *widget.Label
-	fileList    *widget.Entry
-	destEntry   *widget.Entry
-	browseBtn   *widget.Button
-	copyBtn     *widget.Button
-	dateCheck   *widget.Check
-	deleteCheck *widget.Check
-	logArea     *widget.Entry
+	// Reactive UI signals
+	statusSig      state.Signal[string]
+	destSig        state.Signal[string]
+	dateFolderSig  state.Signal[bool]
+	deleteAfterSig state.Signal[bool]
+	copyDisabled   state.Signal[bool]
+	browseDisabled state.Signal[bool]
+	fileCountSig   state.Signal[int]
+	logCountSig    state.Signal[int]
+
+	// List widgets for invalidation / auto-scroll
+	fileListView *listview.Widget
+	logListView  *listview.Widget
 }
 
 func main() {
-	// Load Language File
+	// Load Language File (disk override, falling back to embedded lang/no.json).
 	loadLanguage()
 
-	// NewWithID allows us to use built-in preferences
-	fyneApp := app.NewWithID("com.usbcopy.app")
-	win := fyneApp.NewWindow(getText("app_title", "USB Monitor & Copier"))
-	win.Resize(fyne.NewSize(800, 600))
+	m3 := material3.New(widget.Hex(0x1976D2))
+
+	gogpuApp := gogpu.NewApp(gogpu.DefaultConfig().
+		WithTitle(getText("app_title", "USB Monitor & Copier")).
+		WithSize(800, 600))
+	gogpuApp.SetQuitOnLastWindowClosed(false)
+
+	uiApp := app.New(
+		app.WithWindowProvider(gogpuApp),
+		app.WithPlatformProvider(gogpuApp),
+		app.WithEventSource(gogpuApp.EventSource()),
+		app.WithTheme(m3.AsTheme()),
+	)
 
 	appInstance := &UsbCopyApp{
-		fyneApp:       fyneApp,
-		window:        win,
-		knownDrives:   getRemovableDrives(),
-		guiQueue:      make(chan GuiMessage, 100),
-		useDateFolder: true, // Set default
+		gogpuApp:       gogpuApp,
+		uiApp:          uiApp,
+		knownDrives:    getRemovableDrives(),
+		guiQueue:       make(chan GuiMessage, 100),
+		statusSig:      state.NewSignal(getText("waiting_for_drive", "Waiting for a new USB drive to be connected...")),
+		destSig:        state.NewSignal(""),
+		dateFolderSig:  state.NewSignal(true),
+		deleteAfterSig: state.NewSignal(false),
+		copyDisabled:   state.NewSignal(true),
+		browseDisabled: state.NewSignal(false),
+		fileCountSig:   state.NewSignal(0),
+		logCountSig:    state.NewSignal(0),
 	}
 
-	appInstance.buildUI()
+	uiApp.SetRoot(appInstance.buildUI(m3))
 	appInstance.loadPreferences()
 
-	// --- SYSTEM TRAY INTEGRATION ---
-	fyneApp.SetIcon(theme.StorageIcon())
+	// --- SYSTEM TRAY INTEGRATION (Pure Go, Zero CGO) ---
+	appInstance.setupSystemTray()
 
-	if desk, ok := fyneApp.(desktop.App); ok {
-		m := fyne.NewMenu("USB Copier",
-			fyne.NewMenuItem("Show Window", func() {
-				win.Show()
-			}),
-			fyne.NewMenuItemSeparator(),
-			fyne.NewMenuItem("Quit Application", func() {
-				fyneApp.Quit()
-			}))
-		desk.SetSystemTrayMenu(m)
-	}
-
-	win.SetCloseIntercept(func() {
-		win.Hide()
+	// Intercept window close button to hide to system tray instead of exiting.
+	var closeHookOnce sync.Once
+	gogpuApp.OnSurfaceAvailable(func() {
+		closeHookOnce.Do(func() {
+			if win := gogpuApp.PrimaryWindow(); win != nil {
+				win.SetOnClose(func() bool {
+					win.Hide()
+					return false
+				})
+			}
+		})
 	})
-	// -------------------------------
+	// ---------------------------------------------------
 
-	// Start Goroutines
+	// Start background goroutines.
 	go appInstance.processQueue()
 	go appInstance.monitorUsbDrives()
 
 	appInstance.logMessage(getText("monitoring_started", "Monitoring started. Initial drives: %d", len(appInstance.knownDrives)))
 
-	win.ShowAndRun()
+	if err := desktop.Run(gogpuApp, uiApp); err != nil {
+		log.Fatal(err)
+	}
+	if appInstance.tray != nil {
+		appInstance.tray.Remove()
+	}
 }
 
-// loadLanguage reads the JSON file into the langData map
+func (a *UsbCopyApp) setupSystemTray() {
+	tray := systray.New()
+	a.tray = tray
+
+	showWindow := func() {
+		if win := a.gogpuApp.PrimaryWindow(); win != nil {
+			win.Show()
+			a.gogpuApp.RequestRedraw()
+		}
+	}
+
+	menu := systray.NewMenu()
+	menu.Add("Show Window", showWindow)
+	menu.AddSeparator()
+	menu.Add("Quit Application", func() {
+		tray.Remove()
+		a.gogpuApp.Quit()
+	})
+
+	tray.SetIcon(generateTrayIconPNG()).
+		SetTemplateIcon(generateTemplateIconPNG()).
+		SetTooltip(getText("app_title", "USB Monitor & Copier")).
+		SetMenu(menu)
+	tray.OnClick(showWindow)
+	tray.Show()
+}
+
+// loadLanguage reads lang/no.json from disk if present, otherwise uses the embedded copy.
 func loadLanguage() {
 	langData = make(map[string]string)
 
 	filePath := filepath.Join("lang", "no.json")
-	file, err := os.Open(filePath)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
+		data = embeddedNoLang
+	}
+	if len(data) == 0 {
 		fmt.Println("Warning: lang/no.json not found. Falling back to English.")
 		return
 	}
-	defer file.Close()
 
-	bytes, err := io.ReadAll(file)
-	if err != nil {
-		fmt.Println("Error reading lang/no.json:", err)
-		return
-	}
-
-	err = json.Unmarshal(bytes, &langData)
-	if err != nil {
+	if err := json.Unmarshal(data, &langData); err != nil {
 		fmt.Println("Error parsing lang/no.json:", err)
 	}
 }
@@ -140,74 +201,150 @@ func getText(key string, fallback string, args ...any) string {
 	return val
 }
 
-func (a *UsbCopyApp) buildUI() {
-	a.statusLabel = widget.NewLabel(getText("waiting_for_drive", "Waiting for a new USB drive to be connected..."))
-
-	a.fileList = widget.NewMultiLineEntry()
-	a.fileList.Disable()
-	fileScroll := container.NewScroll(a.fileList)
-
-	a.destEntry = widget.NewEntry()
-
-	a.browseBtn = widget.NewButton(getText("browse_button", "Browse..."), a.selectDestination)
-
-	a.dateCheck = widget.NewCheck(getText("date_folder_check", "Create Date-Stamped Folder (DD-MM-YYYY)"), func(checked bool) {
-		a.useDateFolder = checked
-	})
-	a.dateCheck.SetChecked(true)
-
-	a.deleteCheck = widget.NewCheck(getText("delete_source_check", "Delete Originals From USB After Verification"), func(checked bool) {
-		a.deleteAfterCopy = checked
-	})
-
-	a.copyBtn = widget.NewButton(getText("copy_button", "Copy Files & Verify"), a.startCopyProcess)
-	a.copyBtn.Importance = widget.HighImportance
-	a.copyBtn.Disable()
-
-	a.logArea = widget.NewMultiLineEntry()
-	a.logArea.Disable()
-	logScroll := container.NewScroll(a.logArea)
-
-	// --- Layout Arrangement ---
-
-	destLayout := container.NewBorder(nil, nil, widget.NewLabel(getText("copy_to_label", "Copy to Folder:")), a.browseBtn, a.destEntry)
-	optionsLayout := container.NewHBox(a.dateCheck, a.deleteCheck)
+func (a *UsbCopyApp) buildUI(m3 *material3.Theme) widget.Widget {
+	headingColor := widget.RGBA8(33, 33, 33, 255)
+	bodyColor := widget.RGBA8(55, 55, 55, 255)
+	borderColor := widget.RGBA8(218, 218, 218, 255)
+	surfaceBg := widget.RGBA8(250, 250, 252, 255)
+	cardBg := widget.RGBA8(255, 255, 255, 255)
 
 	// 1. Status Area
-	statusArea := container.NewVBox(
-		widget.NewLabelWithStyle(getText("status_frame", "Status"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		a.statusLabel,
-		widget.NewSeparator(),
-	)
+	statusArea := primitives.VBox(
+		primitives.Text(getText("status_frame", "Status")).
+			FontSize(14).Bold().Color(headingColor),
+		primitives.Text("").
+			ContentSignal(a.statusSig.AsReadonly()).
+			FontSize(13).Color(bodyColor),
+	).Gap(4).Padding(12).Background(cardBg).Rounded(8).BorderStyle(1, borderColor)
 
 	// 2. Files Area
-	filesArea := container.NewBorder(
-		widget.NewLabelWithStyle(getText("files_frame", "Files on USB Drive"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		nil, nil, nil, fileScroll,
+	a.fileListView = listview.New(
+		listview.ItemCountSignal(a.fileCountSig),
+		listview.FixedItemHeight(24),
+		listview.PainterOpt(material3.ListViewPainter{Theme: m3}),
+		listview.BuildItem(func(ctx listview.ItemContext) widget.Widget {
+			a.mu.RLock()
+			var label string
+			if ctx.Index >= 0 && ctx.Index < len(a.files) {
+				label = a.files[ctx.Index]
+			}
+			a.mu.RUnlock()
+			return primitives.Box(
+				primitives.Text(label).FontSize(13).Color(bodyColor),
+			).PaddingXY(10, 4)
+		}),
+		listview.Divider(true),
 	)
 
-	// 3. Destination Area
-	destArea := container.NewVBox(
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle(getText("destination_frame", "Destination & Actions"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		destLayout,
-		optionsLayout,
-		a.copyBtn,
-		widget.NewSeparator(),
+	filesArea := primitives.VBox(
+		primitives.Text(getText("files_frame", "Files on USB Drive")).
+			FontSize(14).Bold().Color(headingColor),
+		primitives.Expanded(
+			primitives.Box(a.fileListView).
+				Background(cardBg).
+				Rounded(6).
+				BorderStyle(1, borderColor),
+		),
+	).Gap(6)
+
+	// 3. Destination & Actions Area
+	destField := textfield.New(
+		textfield.ValueSignal(a.destSig),
+		textfield.Placeholder(getText("copy_to_label", "Copy to Folder:")),
+		textfield.OnChange(func(val string) {
+			a.mu.Lock()
+			a.destinationPath = val
+			a.mu.Unlock()
+			a.syncCopyButtonState()
+		}),
 	)
+
+	browseBtn := button.New(
+		button.TextOpt(getText("browse_button", "Browse...")),
+		button.VariantOpt(button.Outlined),
+		button.DisabledSignal(a.browseDisabled),
+		button.OnClick(a.selectDestination),
+	)
+
+	destRow := primitives.HBox(
+		primitives.Text(getText("copy_to_label", "Copy to Folder:")).
+			FontSize(13).Color(headingColor),
+		primitives.Expanded(destField),
+		browseBtn,
+	).Gap(8).CrossAlign(primitives.CrossAxisCenter)
+
+	dateCheck := checkbox.New(
+		checkbox.LabelOpt(getText("date_folder_check", "Create Date-Stamped Folder (DD-MM-YYYY)")),
+		checkbox.CheckedSignal(a.dateFolderSig),
+	)
+
+	deleteCheck := checkbox.New(
+		checkbox.LabelOpt(getText("delete_source_check", "Delete Originals From USB After Verification")),
+		checkbox.CheckedSignal(a.deleteAfterSig),
+	)
+
+	optionsRow := primitives.HBox(dateCheck, deleteCheck).
+		Gap(16).
+		CrossAlign(primitives.CrossAxisCenter)
+
+	copyBtn := button.New(
+		button.TextOpt(getText("copy_button", "Copy Files & Verify")),
+		button.VariantOpt(button.Filled),
+		button.DisabledSignal(a.copyDisabled),
+		button.OnClick(a.startCopyProcess),
+	)
+
+	destArea := primitives.VBox(
+		primitives.Text(getText("destination_frame", "Destination & Actions")).
+			FontSize(14).Bold().Color(headingColor),
+		destRow,
+		optionsRow,
+		copyBtn,
+	).Gap(10).Padding(12).Background(cardBg).Rounded(8).BorderStyle(1, borderColor)
 
 	// 4. Log Area
-	logArea := container.NewBorder(
-		widget.NewLabelWithStyle(getText("log_frame", "Log"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		nil, nil, nil, logScroll,
+	a.logListView = listview.New(
+		listview.ItemCountSignal(a.logCountSig),
+		listview.FixedItemHeight(22),
+		listview.PainterOpt(material3.ListViewPainter{Theme: m3}),
+		listview.BuildItem(func(ctx listview.ItemContext) widget.Widget {
+			a.mu.RLock()
+			var line string
+			if ctx.Index >= 0 && ctx.Index < len(a.logs) {
+				line = a.logs[ctx.Index]
+			}
+			a.mu.RUnlock()
+			return primitives.Box(
+				primitives.Text(line).FontSize(12).Color(bodyColor),
+			).PaddingXY(10, 3)
+		}),
 	)
 
-	bottomSection := container.NewBorder(destArea, nil, nil, nil, logArea)
-	mainSplit := container.NewVSplit(filesArea, bottomSection)
-	mainSplit.SetOffset(0.4) 
+	logArea := primitives.VBox(
+		primitives.Text(getText("log_frame", "Log")).
+			FontSize(14).Bold().Color(headingColor),
+		primitives.Expanded(
+			primitives.Box(a.logListView).
+				Background(cardBg).
+				Rounded(6).
+				BorderStyle(1, borderColor),
+		),
+	).Gap(6)
 
-	content := container.NewBorder(statusArea, nil, nil, nil, mainSplit)
-	a.window.SetContent(container.NewPadded(content))
+	return primitives.VBox(
+		statusArea,
+		primitives.Expanded(filesArea),
+		destArea,
+		primitives.Expanded(logArea),
+	).Padding(16).Gap(12).Background(surfaceBg)
+}
+
+func (a *UsbCopyApp) syncCopyButtonState() {
+	a.mu.RLock()
+	canCopy := a.sourceDrive != "" && a.destinationPath != "" && !a.copying
+	a.mu.RUnlock()
+	a.copyDisabled.Set(!canCopy)
+	a.gogpuApp.RequestRedraw()
 }
 
 func getRemovableDrives() map[string]bool {
@@ -257,36 +394,76 @@ func (a *UsbCopyApp) processQueue() {
 		switch msg.Type {
 		case "LOG":
 			text := msg.Data.(string)
-			a.logArea.SetText(a.logArea.Text + text + "\n")
+			a.mu.Lock()
+			a.logs = append(a.logs, text)
+			count := len(a.logs)
+			a.mu.Unlock()
+
+			a.logCountSig.Set(count)
+			if a.logListView != nil {
+				a.logListView.InvalidateData()
+				a.logListView.ScrollToIndex(count - 1)
+			}
+			a.gogpuApp.RequestRedraw()
+
 		case "NEW_DRIVE":
 			drive := msg.Data.(string)
 			a.resetUIForNewDrive()
+			a.mu.Lock()
 			a.sourceDrive = drive
-			a.statusLabel.SetText(getText("new_drive_detected", "New USB drive detected: %s", drive))
-			a.logMessage(getText("listing_files", "Detected drive: %s. Listing files...", drive))
+			a.mu.Unlock()
 
-			if a.destinationPath != "" {
-				a.copyBtn.Enable()
+			statusMsg := getText("new_drive_detected", "New USB drive detected: %s", drive)
+			a.statusSig.Set(statusMsg)
+			a.logMessage(getText("listing_files", "Detected drive: %s. Listing files...", drive))
+			if a.tray != nil {
+				a.tray.ShowNotification(getText("app_title", "USB Monitor & Copier"), statusMsg)
 			}
+
+			a.syncCopyButtonState()
 			go a.listFilesOnDrive(drive)
 
 		case "REMOVED_DRIVE":
 			drive := msg.Data.(string)
 			a.logMessage(getText("drive_removed", "Drive removed: %s", drive))
-			if drive == a.sourceDrive {
+			a.mu.RLock()
+			isActive := drive == a.sourceDrive
+			a.mu.RUnlock()
+			if isActive {
 				a.logMessage(getText("active_drive_disconnected", "Active USB drive has been disconnected."))
 				a.resetUIForNewDrive()
 			}
 
 		case "FILE_LIST":
-			a.fileList.SetText(msg.Data.(string))
+			files := msg.Data.([]string)
+			a.mu.Lock()
+			a.files = files
+			count := len(files)
+			a.mu.Unlock()
+
+			a.fileCountSig.Set(count)
+			if a.fileListView != nil {
+				a.fileListView.InvalidateData()
+			}
+			a.gogpuApp.RequestRedraw()
 
 		case "COPY_COMPLETE":
 			results := msg.Data.([]int)
+			a.mu.Lock()
+			a.copying = false
+			a.mu.Unlock()
+			a.browseDisabled.Set(false)
+			a.syncCopyButtonState()
+
 			summary := getText("process_complete", "Process Complete. Copied: %d, Verified: %d, Failed: %d.", results[0], results[1], results[2])
 			a.logMessage(strings.Repeat("-", 20))
 			a.logMessage(summary)
-			a.statusLabel.SetText(summary + getText("safe_to_eject", " You can now safely eject the USB."))
+			finalStatus := summary + getText("safe_to_eject", " You can now safely eject the USB.")
+			a.statusSig.Set(finalStatus)
+			if a.tray != nil {
+				a.tray.ShowNotification(getText("app_title", "USB Monitor & Copier"), finalStatus)
+			}
+			a.gogpuApp.RequestRedraw()
 		}
 	}
 }
@@ -316,44 +493,80 @@ func (a *UsbCopyApp) listFilesOnDrive(drivePath string) {
 	}
 
 	sort.Strings(filePaths)
-	a.guiQueue <- GuiMessage{Type: "FILE_LIST", Data: strings.Join(filePaths, "\n")}
+	a.guiQueue <- GuiMessage{Type: "FILE_LIST", Data: filePaths}
 	a.logMessage(getText("found_files", "Found %d files.", len(filePaths)))
 }
 
 func (a *UsbCopyApp) selectDestination() {
-	dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
-		if uri != nil {
-			path := uri.Path()
-			a.destinationPath = path
-			a.destEntry.SetText(path)
+	a.mu.RLock()
+	initialDir := a.destinationPath
+	a.mu.RUnlock()
 
-			if a.sourceDrive != "" {
-				a.copyBtn.Enable()
-			}
-
-			a.logMessage(getText("destination_set", "Destination set to: %s", path))
-			a.fyneApp.Preferences().SetString("LastDestination", path)
+	go func() {
+		paths, err := a.gogpuApp.ShowOpenFileDialog(gogpu.FileDialogOptions{
+			Title:            getText("copy_to_label", "Copy to Folder:"),
+			Directory:        true,
+			InitialDirectory: initialDir,
+		})
+		if err != nil || len(paths) == 0 {
+			return
 		}
-	}, a.window)
+
+		path := paths[0]
+		a.mu.Lock()
+		a.destinationPath = path
+		a.mu.Unlock()
+
+		a.destSig.Set(path)
+		a.syncCopyButtonState()
+		a.logMessage(getText("destination_set", "Destination set to: %s", path))
+		_ = saveConfig(appConfig{LastDestination: path})
+	}()
 }
 
 func (a *UsbCopyApp) startCopyProcess() {
-	if a.sourceDrive == "" || a.destinationPath == "" {
+	a.mu.RLock()
+	src := a.sourceDrive
+	dst := a.destinationPath
+	a.mu.RUnlock()
+
+	if src == "" || dst == "" {
 		a.logMessage(getText("error_no_source_dest", "Error: Source drive or destination not set."))
 		return
 	}
 
-	if a.deleteAfterCopy {
-		dialog.ShowConfirm(
-			getText("confirm_delete_title", "Confirm Permanent Deletion"),
-			getText("confirm_delete_message", "WARNING: You have selected to delete original files. Continue?"),
-			func(confirmed bool) {
-				if confirmed {
-					a.executeCopy()
-				} else {
+	if a.deleteAfterSig.Get() {
+		confirmed := false
+		dlg := dialog.New(
+			dialog.Title(getText("confirm_delete_title", "Confirm Permanent Deletion")),
+			dialog.Content(
+				primitives.Text(getText("confirm_delete_message", "WARNING: You have selected to delete original files. Continue?")).
+					FontSize(14).
+					Color(widget.RGBA8(55, 55, 55, 255)),
+			),
+			dialog.Actions(
+				dialog.Action{
+					Label:   "Cancel",
+					Variant: dialog.VariantTextOnly,
+				},
+				dialog.Action{
+					Label: "Continue",
+					OnClick: func() {
+						confirmed = true
+						a.executeCopy()
+					},
+					Variant: dialog.VariantFilled,
+					Default: true,
+				},
+			),
+			dialog.OnClose(func() {
+				if !confirmed {
 					a.logMessage(getText("copy_cancelled_by_user", "Copy process cancelled by user."))
 				}
-			}, a.window)
+			}),
+		)
+		dlg.Show(a.uiApp.Window().Context())
+		a.gogpuApp.RequestRedraw()
 		return
 	}
 
@@ -361,8 +574,12 @@ func (a *UsbCopyApp) startCopyProcess() {
 }
 
 func (a *UsbCopyApp) executeCopy() {
+	a.mu.RLock()
+	source := a.sourceDrive
 	finalDest := a.destinationPath
-	if a.useDateFolder {
+	a.mu.RUnlock()
+
+	if a.dateFolderSig.Get() {
 		finalDest = filepath.Join(finalDest, time.Now().Format("02-01-2006"))
 		a.logMessage(getText("date_folder_enabled", "Date-stamped folder enabled: %s", finalDest))
 	}
@@ -372,22 +589,27 @@ func (a *UsbCopyApp) executeCopy() {
 		return
 	}
 
-	a.copyBtn.Disable()
-	a.browseBtn.Disable()
+	a.mu.Lock()
+	a.copying = true
+	a.mu.Unlock()
+	a.copyDisabled.Set(true)
+	a.browseDisabled.Set(true)
+	a.gogpuApp.RequestRedraw()
+
 	a.logMessage(getText("starting_copy", "Starting file copy and verification process..."))
 
-	go a.copyAndVerify(a.sourceDrive, finalDest)
+	deleteOriginals := a.deleteAfterSig.Get()
+	go a.copyAndVerify(source, finalDest, deleteOriginals)
 }
 
-func (a *UsbCopyApp) copyAndVerify(source, dest string) {
+func (a *UsbCopyApp) copyAndVerify(source, dest string, deleteAfterCopy bool) {
 	copied, verified, failed := 0, 0, 0
 
 	defer func() {
 		a.guiQueue <- GuiMessage{Type: "COPY_COMPLETE", Data: []int{copied, verified, failed}}
-		a.browseBtn.Enable()
 	}()
 
-	filepath.WalkDir(source, func(path string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(source, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -401,7 +623,7 @@ func (a *UsbCopyApp) copyAndVerify(source, dest string) {
 		destPath := filepath.Join(dest, relPath)
 
 		if d.IsDir() {
-			os.MkdirAll(destPath, os.ModePerm)
+			_ = os.MkdirAll(destPath, os.ModePerm)
 			return nil
 		}
 
@@ -422,9 +644,9 @@ func (a *UsbCopyApp) copyAndVerify(source, dest string) {
 			verified++
 
 			// 3. Delete Logic
-			if a.deleteAfterCopy {
+			if deleteAfterCopy {
 				a.logMessage(getText("deleting_source_file", "  └─ Deleting from source: %s", relPath))
-				os.Remove(path)
+				_ = os.Remove(path)
 			}
 		} else {
 			a.logMessage(getText("verification_failed", "%s: FAILED verification!", relPath))
@@ -471,20 +693,33 @@ func (a *UsbCopyApp) logMessage(message string) {
 }
 
 func (a *UsbCopyApp) resetUIForNewDrive() {
-	a.statusLabel.SetText(getText("waiting_for_drive", "Waiting for a new USB drive to be connected..."))
-	a.fileList.SetText("")
-	a.logArea.SetText("")
-	a.copyBtn.Disable()
+	a.mu.Lock()
 	a.sourceDrive = ""
+	a.files = nil
+	a.logs = nil
+	a.mu.Unlock()
+
+	a.statusSig.Set(getText("waiting_for_drive", "Waiting for a new USB drive to be connected..."))
+	a.fileCountSig.Set(0)
+	a.logCountSig.Set(0)
+	if a.fileListView != nil {
+		a.fileListView.InvalidateData()
+	}
+	if a.logListView != nil {
+		a.logListView.InvalidateData()
+	}
+	a.syncCopyButtonState()
 }
 
 func (a *UsbCopyApp) loadPreferences() {
-	savedDest := a.fyneApp.Preferences().String("LastDestination")
-	if savedDest != "" {
-		if stat, err := os.Stat(savedDest); err == nil && stat.IsDir() {
-			a.destinationPath = savedDest
-			a.destEntry.SetText(savedDest)
-			a.logMessage(getText("loaded_destination", "Loaded last destination: %s", savedDest))
+	cfg := loadConfig()
+	if cfg.LastDestination != "" {
+		if stat, err := os.Stat(cfg.LastDestination); err == nil && stat.IsDir() {
+			a.mu.Lock()
+			a.destinationPath = cfg.LastDestination
+			a.mu.Unlock()
+			a.destSig.Set(cfg.LastDestination)
+			a.logMessage(getText("loaded_destination", "Loaded last destination: %s", cfg.LastDestination))
 		}
 	}
 }
