@@ -16,7 +16,7 @@ func configFilePath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "usbcopier", "config.json"), nil
+	return filepath.Join(dir, "mediacopier", "config.json"), nil
 }
 
 func loadConfig() appConfig {

@@ -16,5 +16,5 @@ CGO_ENABLED=0 go build .
 ## Notes
 
 - Translations are loaded from `lang/no.json` if present in the working directory, with an embedded copy as fallback.
-- The last selected destination folder is saved to `usbcopier/config.json` inside your OS user config directory (`os.UserConfigDir()`).
+- The last selected destination folder is saved to `mediacopier/config.json` inside your OS user config directory (`os.UserConfigDir()`).
 - Closing the window minimizes it to the system tray; use the tray icon or menu to restore the window or quit.
