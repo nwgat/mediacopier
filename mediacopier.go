@@ -46,7 +46,7 @@ type GuiMessage struct {
 // Global dictionary for translations.
 var langData map[string]string
 
-type UsbCopyApp struct {
+type MediaCopierApp struct {
 	gogpuApp *gogpu.App
 	uiApp    *app.App
 	tray     *systray.SystemTray
@@ -94,7 +94,7 @@ func main() {
 		app.WithTheme(m3.AsTheme()),
 	)
 
-	appInstance := &UsbCopyApp{
+	appInstance := &MediaCopierApp{
 		gogpuApp:       gogpuApp,
 		uiApp:          uiApp,
 		knownDrives:    getRemovableDrives(),
@@ -143,7 +143,7 @@ func main() {
 	}
 }
 
-func (a *UsbCopyApp) setupSystemTray() {
+func (a *MediaCopierApp) setupSystemTray() {
 	tray := systray.New()
 	a.tray = tray
 
@@ -201,7 +201,7 @@ func getText(key string, fallback string, args ...any) string {
 	return val
 }
 
-func (a *UsbCopyApp) buildUI(m3 *material3.Theme) widget.Widget {
+func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	headingColor := widget.RGBA8(33, 33, 33, 255)
 	bodyColor := widget.RGBA8(55, 55, 55, 255)
 	borderColor := widget.RGBA8(218, 218, 218, 255)
@@ -339,7 +339,7 @@ func (a *UsbCopyApp) buildUI(m3 *material3.Theme) widget.Widget {
 	).Padding(16).Gap(12).Background(surfaceBg)
 }
 
-func (a *UsbCopyApp) syncCopyButtonState() {
+func (a *MediaCopierApp) syncCopyButtonState() {
 	a.mu.RLock()
 	canCopy := a.sourceDrive != "" && a.destinationPath != "" && !a.copying
 	a.mu.RUnlock()
@@ -367,7 +367,7 @@ func getRemovableDrives() map[string]bool {
 	return drives
 }
 
-func (a *UsbCopyApp) monitorUsbDrives() {
+func (a *MediaCopierApp) monitorUsbDrives() {
 	for {
 		time.Sleep(2 * time.Second)
 		currentDrives := getRemovableDrives()
@@ -389,7 +389,7 @@ func (a *UsbCopyApp) monitorUsbDrives() {
 	}
 }
 
-func (a *UsbCopyApp) processQueue() {
+func (a *MediaCopierApp) processQueue() {
 	for msg := range a.guiQueue {
 		switch msg.Type {
 		case "LOG":
@@ -468,7 +468,7 @@ func (a *UsbCopyApp) processQueue() {
 	}
 }
 
-func (a *UsbCopyApp) listFilesOnDrive(drivePath string) {
+func (a *MediaCopierApp) listFilesOnDrive(drivePath string) {
 	var filePaths []string
 
 	err := filepath.WalkDir(drivePath, func(path string, d fs.DirEntry, err error) error {
@@ -497,7 +497,7 @@ func (a *UsbCopyApp) listFilesOnDrive(drivePath string) {
 	a.logMessage(getText("found_files", "Found %d files.", len(filePaths)))
 }
 
-func (a *UsbCopyApp) selectDestination() {
+func (a *MediaCopierApp) selectDestination() {
 	a.mu.RLock()
 	initialDir := a.destinationPath
 	a.mu.RUnlock()
@@ -524,7 +524,7 @@ func (a *UsbCopyApp) selectDestination() {
 	}()
 }
 
-func (a *UsbCopyApp) startCopyProcess() {
+func (a *MediaCopierApp) startCopyProcess() {
 	a.mu.RLock()
 	src := a.sourceDrive
 	dst := a.destinationPath
@@ -573,7 +573,7 @@ func (a *UsbCopyApp) startCopyProcess() {
 	a.executeCopy()
 }
 
-func (a *UsbCopyApp) executeCopy() {
+func (a *MediaCopierApp) executeCopy() {
 	a.mu.RLock()
 	source := a.sourceDrive
 	finalDest := a.destinationPath
@@ -602,7 +602,7 @@ func (a *UsbCopyApp) executeCopy() {
 	go a.copyAndVerify(source, finalDest, deleteOriginals)
 }
 
-func (a *UsbCopyApp) copyAndVerify(source, dest string, deleteAfterCopy bool) {
+func (a *MediaCopierApp) copyAndVerify(source, dest string, deleteAfterCopy bool) {
 	copied, verified, failed := 0, 0, 0
 
 	defer func() {
@@ -688,11 +688,11 @@ func calculateSHA256(filePath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (a *UsbCopyApp) logMessage(message string) {
+func (a *MediaCopierApp) logMessage(message string) {
 	a.guiQueue <- GuiMessage{Type: "LOG", Data: message}
 }
 
-func (a *UsbCopyApp) resetUIForNewDrive() {
+func (a *MediaCopierApp) resetUIForNewDrive() {
 	a.mu.Lock()
 	a.sourceDrive = ""
 	a.files = nil
@@ -711,7 +711,7 @@ func (a *UsbCopyApp) resetUIForNewDrive() {
 	a.syncCopyButtonState()
 }
 
-func (a *UsbCopyApp) loadPreferences() {
+func (a *MediaCopierApp) loadPreferences() {
 	cfg := loadConfig()
 	if cfg.LastDestination != "" {
 		if stat, err := os.Stat(cfg.LastDestination); err == nil && stat.IsDir() {

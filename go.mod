@@ -1,4 +1,4 @@
-module usbcopy
+module mediacopier
 
 go 1.25.0
 
