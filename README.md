@@ -8,9 +8,20 @@ Built in **100% Pure Go (`CGO_ENABLED=0`)** using [`gogpu/ui`](https://github.co
 
 Requires **Go 1.25+**. No C compiler or CGO is needed.
 
+### Linux / macOS
+
 ```bash
 go mod tidy
-CGO_ENABLED=0 go build .
+CGO_ENABLED=0 go build -ldflags "-s -w" .
+```
+
+### Windows (PowerShell)
+
+Use `-H=windowsgui` so launching `mediacopier.exe` does not open a console window:
+
+```powershell
+go mod tidy
+$env:CGO_ENABLED="0"; go build -ldflags "-H=windowsgui -s -w" .
 ```
 
 ## Notes
