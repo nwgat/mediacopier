@@ -1,4 +1,4 @@
-# usbcopier
+# mediacopier
 
 Copy contents of a USB/SD drive to a local folder with an optional date-stamped subfolder (`DD-MM-YYYY`), verify every file with SHA-256, and optionally delete originals from the USB/SD drive after verification.
 
