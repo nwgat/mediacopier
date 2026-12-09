@@ -26,39 +26,21 @@ jobs:
       - name: Resolve dependencies
         run: go mod tidy
 
-      - name: Build release binaries
+      - name: Build Windows amd64 binary
         env:
           CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
         run: |
           mkdir -p dist
-
-          targets=(
-            "windows amd64 .exe"
-            "windows arm64 .exe"
-            "linux amd64 "
-            "linux arm64 "
-            "darwin amd64 "
-            "darwin arm64 "
-          )
-
-          for target in "${targets[@]}"; do
-            read -r goos goarch ext <<< "$target"
-            ldflags="-s -w"
-            if [ "$goos" = "windows" ]; then
-              ldflags="-H=windowsgui -s -w"
-            fi
-            out="dist/mediacopier-${goos}-${goarch}${ext}"
-            echo "Building ${out}..."
-            GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags "$ldflags" -o "$out" .
-          done
-
-          (cd dist && sha256sum mediacopier-* > checksums.txt)
+          go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist/mediacopier-windows-amd64.exe .
+          (cd dist && sha256sum mediacopier-windows-amd64.exe > checksums.txt)
           ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mediacopier-release-binaries
+          name: mediacopier-windows-amd64
           path: dist/*
 
       - name: Publish GitHub Release
