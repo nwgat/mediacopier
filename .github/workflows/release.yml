@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve dependencies
+        run: go mod tidy
+
+      - name: Build release binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+
+          targets=(
+            "windows amd64 .exe"
+            "windows arm64 .exe"
+            "linux amd64 "
+            "linux arm64 "
+            "darwin amd64 "
+            "darwin arm64 "
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch ext <<< "$target"
+            ldflags="-s -w"
+            if [ "$goos" = "windows" ]; then
+              ldflags="-H=windowsgui -s -w"
+            fi
+            out="dist/mediacopier-${goos}-${goarch}${ext}"
+            echo "Building ${out}..."
+            GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags "$ldflags" -o "$out" .
+          done
+
+          (cd dist && sha256sum mediacopier-* > checksums.txt)
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediacopier-release-binaries
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes
+          fi
