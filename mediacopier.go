@@ -29,7 +29,7 @@ import (
 	"github.com/gogpu/ui/desktop"
 	"github.com/gogpu/ui/primitives"
 	"github.com/gogpu/ui/state"
-	"github.com/gogpu/ui/theme/material3"
+	"github.com/gogpu/ui/theme/fluent"
 	"github.com/gogpu/ui/widget"
 	"github.com/shirou/gopsutil/v3/disk"
 )
@@ -47,9 +47,10 @@ type GuiMessage struct {
 var langData map[string]string
 
 type MediaCopierApp struct {
-	gogpuApp *gogpu.App
-	uiApp    *app.App
-	tray     *systray.SystemTray
+	gogpuApp    *gogpu.App
+	uiApp       *app.App
+	tray        *systray.SystemTray
+	fluentTheme *fluent.Theme
 
 	mu              sync.RWMutex
 	sourceDrive     string
@@ -80,7 +81,7 @@ func main() {
 	// Load Language File (disk override, falling back to embedded lang/no.json).
 	loadLanguage()
 
-	m3 := material3.New(widget.Hex(0x1976D2))
+	ft := fluent.NewTheme()
 
 	gogpuApp := gogpu.NewApp(gogpu.DefaultConfig().
 		WithTitle(getText("app_title", "USB Monitor & Copier")).
@@ -91,12 +92,13 @@ func main() {
 		app.WithWindowProvider(gogpuApp),
 		app.WithPlatformProvider(gogpuApp),
 		app.WithEventSource(gogpuApp.EventSource()),
-		app.WithTheme(m3.AsTheme()),
+		app.WithTheme(ft.AsTheme()),
 	)
 
 	appInstance := &MediaCopierApp{
 		gogpuApp:       gogpuApp,
 		uiApp:          uiApp,
+		fluentTheme:    ft,
 		knownDrives:    getRemovableDrives(),
 		guiQueue:       make(chan GuiMessage, 100),
 		statusSig:      state.NewSignal(getText("waiting_for_drive", "Waiting for a new USB drive to be connected...")),
@@ -109,7 +111,7 @@ func main() {
 		logCountSig:    state.NewSignal(0),
 	}
 
-	uiApp.SetRoot(appInstance.buildUI(m3))
+	uiApp.SetRoot(appInstance.buildUI(ft))
 	appInstance.loadPreferences()
 
 	// --- SYSTEM TRAY INTEGRATION (Pure Go, Zero CGO) ---
@@ -201,12 +203,19 @@ func getText(key string, fallback string, args ...any) string {
 	return val
 }
 
-func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
-	headingColor := widget.RGBA8(33, 33, 33, 255)
-	bodyColor := widget.RGBA8(55, 55, 55, 255)
-	borderColor := widget.RGBA8(218, 218, 218, 255)
-	surfaceBg := widget.RGBA8(250, 250, 252, 255)
-	cardBg := widget.RGBA8(255, 255, 255, 255)
+func (a *MediaCopierApp) buildUI(ft *fluent.Theme) widget.Widget {
+	cs := ft.Colors
+	headingColor := cs.OnSurface
+	bodyColor := cs.OnSurface
+	secondaryTextColor := cs.OnSurfaceSecond
+	borderColor := cs.StrokeDefault
+	surfaceBg := cs.SurfaceSecondary
+	cardBg := cs.Surface
+
+	listPainter := fluentListViewPainter{theme: ft}
+	btnPainter := fluent.ButtonPainter{Theme: ft}
+	checkPainter := fluent.CheckboxPainter{Theme: ft}
+	textFieldPainter := fluent.TextFieldPainter{Theme: ft}
 
 	// 1. Status Area
 	statusArea := primitives.VBox(
@@ -214,14 +223,14 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 			FontSize(14).Bold().Color(headingColor),
 		primitives.Text("").
 			ContentSignal(a.statusSig.AsReadonly()).
-			FontSize(13).Color(bodyColor),
+			FontSize(13).Color(secondaryTextColor),
 	).Gap(4).Padding(12).Background(cardBg).Rounded(8).BorderStyle(1, borderColor)
 
 	// 2. Files Area
 	a.fileListView = listview.New(
 		listview.ItemCountSignal(a.fileCountSig),
 		listview.FixedItemHeight(24),
-		listview.PainterOpt(material3.ListViewPainter{Theme: m3}),
+		listview.PainterOpt(listPainter),
 		listview.BuildItem(func(ctx listview.ItemContext) widget.Widget {
 			a.mu.RLock()
 			var label string
@@ -242,7 +251,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 		primitives.Expanded(
 			primitives.Box(a.fileListView).
 				Background(cardBg).
-				Rounded(6).
+				Rounded(4).
 				BorderStyle(1, borderColor),
 		),
 	).Gap(6)
@@ -251,6 +260,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	destField := textfield.New(
 		textfield.ValueSignal(a.destSig),
 		textfield.Placeholder(getText("copy_to_label", "Copy to Folder:")),
+		textfield.PainterOpt(textFieldPainter),
 		textfield.OnChange(func(val string) {
 			a.mu.Lock()
 			a.destinationPath = val
@@ -262,6 +272,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	browseBtn := button.New(
 		button.TextOpt(getText("browse_button", "Browse...")),
 		button.VariantOpt(button.Outlined),
+		button.PainterOpt(btnPainter),
 		button.DisabledSignal(a.browseDisabled),
 		button.OnClick(a.selectDestination),
 	)
@@ -276,11 +287,13 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	dateCheck := checkbox.New(
 		checkbox.LabelOpt(getText("date_folder_check", "Create Date-Stamped Folder (DD-MM-YYYY)")),
 		checkbox.CheckedSignal(a.dateFolderSig),
+		checkbox.PainterOpt(checkPainter),
 	)
 
 	deleteCheck := checkbox.New(
 		checkbox.LabelOpt(getText("delete_source_check", "Delete Originals From USB After Verification")),
 		checkbox.CheckedSignal(a.deleteAfterSig),
+		checkbox.PainterOpt(checkPainter),
 	)
 
 	optionsRow := primitives.HBox(dateCheck, deleteCheck).
@@ -290,6 +303,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	copyBtn := button.New(
 		button.TextOpt(getText("copy_button", "Copy Files & Verify")),
 		button.VariantOpt(button.Filled),
+		button.PainterOpt(btnPainter),
 		button.DisabledSignal(a.copyDisabled),
 		button.OnClick(a.startCopyProcess),
 	)
@@ -306,7 +320,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 	a.logListView = listview.New(
 		listview.ItemCountSignal(a.logCountSig),
 		listview.FixedItemHeight(22),
-		listview.PainterOpt(material3.ListViewPainter{Theme: m3}),
+		listview.PainterOpt(listPainter),
 		listview.BuildItem(func(ctx listview.ItemContext) widget.Widget {
 			a.mu.RLock()
 			var line string
@@ -315,7 +329,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 			}
 			a.mu.RUnlock()
 			return primitives.Box(
-				primitives.Text(line).FontSize(12).Color(bodyColor),
+				primitives.Text(line).FontSize(12).Color(secondaryTextColor),
 			).PaddingXY(10, 3)
 		}),
 	)
@@ -326,7 +340,7 @@ func (a *MediaCopierApp) buildUI(m3 *material3.Theme) widget.Widget {
 		primitives.Expanded(
 			primitives.Box(a.logListView).
 				Background(cardBg).
-				Rounded(6).
+				Rounded(4).
 				BorderStyle(1, borderColor),
 		),
 	).Gap(6)
@@ -542,8 +556,9 @@ func (a *MediaCopierApp) startCopyProcess() {
 			dialog.Content(
 				primitives.Text(getText("confirm_delete_message", "WARNING: You have selected to delete original files. Continue?")).
 					FontSize(14).
-					Color(widget.RGBA8(55, 55, 55, 255)),
+					Color(a.fluentTheme.Colors.OnSurfaceSecond),
 			),
+			dialog.PainterOpt(fluent.DialogPainter{Theme: a.fluentTheme}),
 			dialog.Actions(
 				dialog.Action{
 					Label:   "Cancel",
