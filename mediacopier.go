@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +30,6 @@ import (
 	"github.com/gogpu/ui/state"
 	"github.com/gogpu/ui/theme/fluent"
 	"github.com/gogpu/ui/widget"
-	"github.com/shirou/gopsutil/v3/disk"
 )
 
 //go:embed lang/no.json
@@ -361,26 +359,6 @@ func (a *MediaCopierApp) syncCopyButtonState() {
 	a.gogpuApp.RequestRedraw()
 }
 
-func getRemovableDrives() map[string]bool {
-	drives := make(map[string]bool)
-	partitions, err := disk.Partitions(false)
-	if err != nil {
-		return drives
-	}
-
-	for _, p := range partitions {
-		optsString := strings.Join(p.Opts, ",")
-		if strings.Contains(optsString, "removable") || strings.Contains(optsString, "external") {
-			drives[p.Mountpoint] = true
-			continue
-		}
-		if strings.HasPrefix(p.Mountpoint, "/media") || strings.HasPrefix(p.Mountpoint, "/run/media") {
-			drives[p.Mountpoint] = true
-		}
-	}
-	return drives
-}
-
 func (a *MediaCopierApp) monitorUsbDrives() {
 	for {
 		time.Sleep(2 * time.Second)
@@ -483,19 +461,7 @@ func (a *MediaCopierApp) processQueue() {
 }
 
 func (a *MediaCopierApp) listFilesOnDrive(drivePath string) {
-	var filePaths []string
-
-	err := filepath.WalkDir(drivePath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			rel, _ := filepath.Rel(drivePath, path)
-			filePaths = append(filePaths, rel)
-		}
-		return nil
-	})
-
+	filePaths, err := collectFilesOnDrive(drivePath)
 	if err != nil {
 		a.logMessage(getText("error_listing_files", "Error listing files: %v", err))
 		return
@@ -506,7 +472,6 @@ func (a *MediaCopierApp) listFilesOnDrive(drivePath string) {
 		return
 	}
 
-	sort.Strings(filePaths)
 	a.guiQueue <- GuiMessage{Type: "FILE_LIST", Data: filePaths}
 	a.logMessage(getText("found_files", "Found %d files.", len(filePaths)))
 }
@@ -626,7 +591,13 @@ func (a *MediaCopierApp) copyAndVerify(source, dest string, deleteAfterCopy bool
 
 	_ = filepath.WalkDir(source, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if path == source {
+				return err
+			}
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 
 		if _, statErr := os.Stat(source); os.IsNotExist(statErr) {
@@ -634,13 +605,18 @@ func (a *MediaCopierApp) copyAndVerify(source, dest string, deleteAfterCopy bool
 			return fmt.Errorf("disconnected")
 		}
 
-		relPath, _ := filepath.Rel(source, path)
-		destPath := filepath.Join(dest, relPath)
-
 		if d.IsDir() {
+			if path != source && shouldSkipDir(d.Name()) {
+				return fs.SkipDir
+			}
+			relPath, _ := filepath.Rel(source, path)
+			destPath := filepath.Join(dest, relPath)
 			_ = os.MkdirAll(destPath, os.ModePerm)
 			return nil
 		}
+
+		relPath, _ := filepath.Rel(source, path)
+		destPath := filepath.Join(dest, relPath)
 
 		// 1. Copy
 		if err := copyFile(path, destPath); err != nil {
